@@ -12,6 +12,17 @@ To update, download the newest `main.py` (or run `git pull`) and replace the old
 
 ---
 
+## 1.1.0 – 2026-12-02
+
+### Added
+
+- **`--json`:** also writes all report data as `PD_report_<study name>.json` next to the HTML: headline numbers, counts, per-raw-file statistics, study design, channel loading, key settings, methods draft, every workflow parameter (full values), log lines, warnings and versions. Useful to compare runs or reuse the numbers in scripts. `--anonymize` applies to it too.
+- **`--out FOLDER`:** writes the HTML, JSON and PDF into the given folder (created if missing) instead of next to the input files. A relative `-o` path is placed inside it.
+
+### Fixed
+
+- **Per-raw-file statistics for PD 3.x:** PD 3.2 stores file ids (`SpectrumFileId`, `StudyFileId`) instead of `SpectrumFileName` in `TargetPsms` and `MSnSpectrumInfo`. They are now mapped to the raw files through `WorkflowInputFiles`, so MS/MS spectra, filtered PSMs and ID rate per fraction appear again.
+
 ## 1.0.0 – 2026-10-20
 
 First public release.
@@ -49,6 +60,7 @@ First public release.
 | File type | PD version | Status |
 |---|---|---|
 | `.pdResult` | 2.2 (also after an upgrade by 3.3) | Tested |
+| `.pdResult` / `.msf` | 3.2 | Tested (TMTpro 16, MS3) |
 | `.pdResult` / `.msf` | other 2.x and 3.x | Expected to work. Missing tables or columns are skipped. |
 | `.pdStudy` | 2.x / 3.x (XML) | Tested with 2.2 |
 | `.msf` | 1.x | Version information only |

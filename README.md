@@ -2,6 +2,8 @@
 
 **Turn Proteome Discoverer result files into a clean HTML / PDF report you can send to collaborators.**
 
+**Latest version: 1.1.0** (2026-12-02): adds JSON output (`--json`), an output folder (`--out`) and per-raw-file statistics for PD 3.x. See [VERSIONS.md](VERSIONS.md) for all changes.
+
 `pd-study-report` reads Thermo Proteome Discoverer (PD) `.pdResult`, `.msf` and `.pdStudy` files and writes a single, self-contained report covering:
 
 - the study design
@@ -63,7 +65,7 @@ Check that Python works:
 
 ```bash
 python --version          # Windows may also use: py --version
-python main.py --version  # pd-study-report 1.0.0
+python main.py --version  # pd-study-report 1.1.0
 ```
 
 ---
@@ -88,9 +90,28 @@ python main.py "D:\Studies\MyStudy" --fast
 
 # 6. Choose the output file and title, and open the report when done
 python main.py "D:\Studies\MyStudy" -o reports/mystudy.html --title "Project X – TMT time course" --open
+
+# 7. HTML + JSON into a folder of your choice (e.g. to compare several runs)
+python main.py "D:\Studies\MyStudy" --json --out reports
 ```
 
-By default the report is saved next to the input files as `PD_report_<study name>.html` (and `.pdf`).
+By default the report is saved next to the input files as `PD_report_<study name>.html` (and `.pdf`, `.json`). With `--out`, the files go into that folder instead.
+
+### JSON output
+
+`--json` writes the data behind the report as one JSON file, so you can compare runs or feed the numbers into your own scripts. It has one entry per input file under `files`, with:
+
+| Key | Content |
+|---|---|
+| `summary` | The headline numbers: raw files, MS/MS spectra, and PSMs, peptide groups, protein groups passing the PD filters, high-confidence master proteins |
+| `counts` | Total / high-confidence / passing-filter counts per level, master proteins by confidence |
+| `raw_files` | Each raw file with instrument, dates, size, MS/MS spectra, PSMs and ID rate |
+| `study`, `channel_loading` | Samples, channels, factors, file sets and summed reporter abundance per channel |
+| `key_settings`, `methods_summary` | The key settings table and the methods draft |
+| `workflows` | Every workflow with all node parameters (full values, not shortened) |
+| `log`, `warnings`, `versions` | Selected log lines, PD warnings, PD version and schema history |
+
+`.pdStudy` entries contain `study` and `analyses` instead. `--anonymize` applies to the JSON in the same way as to the HTML.
 
 ### Options
 
@@ -98,6 +119,8 @@ By default the report is saved next to the input files as `PD_report_<study name
 |---|---|
 | `paths` | Files and/or folders to read (default: the folder of `main.py`) |
 | `-o`, `--output` | Path of the HTML report |
+| `--out FOLDER` | Folder for the report files (created if missing). A relative `-o` path is placed inside it |
+| `--json` | Also write all report data as `PD_report_<study name>.json`, next to the HTML |
 | `--pdf` | Also write a PDF (A4, page numbers, appendix expanded) |
 | `--anonymize` | Hide user names, computer names and folder paths |
 | `--fast` | Skip counting peptide groups and PSMs (the slowest step on huge files) |
@@ -170,7 +193,7 @@ Opening a `.pdResult` in a newer PD version upgrades its file format. The report
 
 ### Known limitations
 
-- It has been tested with PD 2.2 results, including one later opened in PD 3.3. Other PD 2.x / 3.x versions should work: missing tables or columns are skipped rather than causing errors. Please open an issue if a section is empty for your files.
+- It has been tested with PD 2.2 results (including one later opened in PD 3.3) and PD 3.2 results (TMTpro 16, MS3). Other PD 2.x / 3.x versions should work: missing tables or columns are skipped rather than causing errors. Please open an issue if a section is empty for your files.
 - PD 1.x `.msf` files are not parsed in detail; only version information is listed.
 - The channel-loading table assumes that abundance arrays follow the sample order of the study. This is the case for PD's standard reporter-ion workflows.
 - The PDF is printed by a headless Edge, Chrome or Chromium. If none is installed, print the HTML report from any browser.

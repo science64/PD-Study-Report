@@ -13,6 +13,7 @@
 # Generated reports (contain study details)
 PD_report_*.html
 PD_report_*.pdf
+PD_report_*.json
 
 # Python
 __pycache__/

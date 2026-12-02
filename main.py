@@ -2,7 +2,7 @@
 pd-study-report
 
 Finds Proteome Discoverer files (.pdResult, .msf, .pdStudy) and writes a
-self-contained HTML report (optionally also a PDF) with the study design,
+self-contained HTML report (optionally also a PDF and JSON file) with the study design,
 raw files, search / validation / quantification settings, identification
 numbers and software versions - ready to send to collaborators.
 
@@ -12,12 +12,14 @@ Usage:
     python main.py                          # files in the folder of this script
     python main.py D:/Studies/MyStudy       # files in another folder
     python main.py my.pdResult --pdf        # one file, HTML + PDF
+    python main.py D:/Studies/MyStudy --json --out reports   # HTML + JSON in ./reports
     python main.py --help                   # all options
 """
 
 import argparse
 import glob
 import html
+import json
 import os
 import re
 import shutil
@@ -32,7 +34,7 @@ import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # ---------------- settings ----------------
 MAX_VALUE_LENGTH = 300   # long values (e.g. XML) are shortened in the report
@@ -401,8 +403,30 @@ def decode_abundances(blob):
     return values
 
 
+def file_name_lookup(con, tables):
+    """WorkflowInputFiles FileID / StudyFileID -> raw file name (lower case)."""
+    lookup = {}
+    if "WorkflowInputFiles" in tables:
+        for row in fetch_dicts(con, "SELECT * FROM WorkflowInputFiles"):
+            name = basename_any(row.get("FileName") or "").lower()
+            for key in ("FileID", "StudyFileID"):
+                if name and row.get(key) not in (None, ""):
+                    lookup[str(row[key]).lower()] = name
+    return lookup
+
+
+def file_column(cols):
+    """Column naming the spectrum file: a file name (PD 2.x) or a file id (PD 3.x)."""
+    return next((c for c in ("SpectrumFileName", "SpectrumFileId", "SpectrumFileID", "StudyFileId") if c in cols), None)
+
+
 def count_results(con, tables, detailed):
     counts, per_file = {}, {}
+    names = file_name_lookup(con, tables)
+
+    def file_key(value):
+        key = str(value).lower()
+        return names.get(key, key)
 
     def one(sql):
         try:
@@ -467,12 +491,13 @@ def count_results(con, tables, detailed):
         conf_col = next((c for c in ("MatchConfidence", "Confidence") if c in cols), None)
         high = f'SUM("{conf_col}"={HIGH})' if conf_col else "NULL"
         filtered = 'SUM("ExcludedBy"=-1)' if "ExcludedBy" in cols else "NULL"
-        group = '"SpectrumFileName"' if "SpectrumFileName" in cols else "''"
+        file_col = file_column(cols)
+        group = f'"{file_col}"' if file_col else "''"
         totals = [0, 0, 0]
         try:
             for name, n, n_high, n_filtered in con.execute(
                     f'SELECT {group}, COUNT(*), {high}, {filtered} FROM "TargetPsms" GROUP BY 1'):
-                per_file.setdefault(str(name).lower(), {}).update(
+                per_file.setdefault(file_key(name), {}).update(
                     {"psms": n, "psms_high": n_high, "psms_filtered": n_filtered})
                 totals = [t + (v or 0) for t, v in zip(totals, (n, n_high, n_filtered))]
             counts["psms"] = (totals[0], totals[1] if conf_col else None,
@@ -480,11 +505,12 @@ def count_results(con, tables, detailed):
         except sqlite3.Error:
             pass
 
-    if detailed and "MSnSpectrumInfo" in tables and "SpectrumFileName" in get_columns(con, "MSnSpectrumInfo"):
+    file_col = file_column(get_columns(con, "MSnSpectrumInfo")) if "MSnSpectrumInfo" in tables else None
+    if detailed and file_col:
         try:
             for name, n in con.execute(
-                    'SELECT "SpectrumFileName", COUNT(*) FROM "MSnSpectrumInfo" GROUP BY 1'):
-                per_file.setdefault(str(name).lower(), {})["spectra"] = n
+                    f'SELECT "{file_col}", COUNT(*) FROM "MSnSpectrumInfo" GROUP BY 1'):
+                per_file.setdefault(file_key(name), {})["spectra"] = n
         except sqlite3.Error:
             pass
     return counts, per_file, channel_sums
@@ -729,9 +755,9 @@ def collect_key_settings(workflows):
             if engines:
                 rows.insert(0, ("Search engine", ", ".join(engines), ""))
             if static:
-                rows.append(("Static modifications", Html("<br>".join(esc(m) for m in static)), ""))
+                rows.append(("Static modifications", static, ""))  # lists: one entry per line
             if dynamic:
-                rows.append(("Dynamic modifications", Html("<br>".join(esc(m) for m in dynamic)), ""))
+                rows.append(("Dynamic modifications", dynamic, ""))
         if rows:
             sections[title] = rows
     return sections
@@ -1104,6 +1130,8 @@ def render_key_settings(sec, workflows, title="Search, validation and quantifica
     for name, rows in sections.items():
         out.append(f'<tr class="group"><th colspan="3">{esc(name)}</th></tr>')
         for label, value, node in rows:
+            if isinstance(value, list):
+                value = Html("<br>".join(esc(v) for v in value))
             out.append(f'<tr><td>{esc(label)}</td><td>{esc(value)}</td><td class="muted nowrap">{esc(node)}</td></tr>')
     out.append("</tbody></table></div>")
     return "".join(out)
@@ -1363,6 +1391,126 @@ def render_report(reports, title, expand=False):
 """
 
 
+# ======================= JSON =======================
+
+def named(values, names):
+    """A (total, high, filtered) style tuple as a dict with readable keys."""
+    return dict(zip(names, values)) if values else None
+
+
+def json_counts(c):
+    out = {"msms_spectra": c.get("spectra"),
+           "psms": named(c.get("psms"), ("total", "high_confidence", "passing_filters")),
+           "peptide_groups": named(c.get("peptides"), ("total", "high_confidence", "passing_filters")),
+           "proteins_incl_non_master": c.get("proteins"),
+           "protein_groups": named(c.get("protein_groups"), ("total", "passing_filters"))}
+    if c.get("master") is not None:
+        by_conf = c.get("master_by_conf") or {}
+        out["master_proteins"] = {
+            "total": c["master"], "high_confidence": by_conf.get(HIGH),
+            "by_confidence": {CONFIDENCE_NAMES.get(k, "not set" if k is None else str(k)): v
+                              for k, v in sorted(by_conf.items(), key=lambda kv: -(kv[0] or 0))},
+            "contaminants": c.get("master_contaminants")}
+    return {k: v for k, v in out.items() if v is not None}
+
+
+def json_summary(rep):
+    """The headline numbers of the report tiles."""
+    c = rep.get("counts", {})
+    psms = c.get("psms") or (None, None, None)
+    peptides = c.get("peptides") or (None, None, None)
+    groups = c.get("protein_groups") or (None, None)
+    return {"raw_files": len(rep.get("raw_files", [])), "msms_spectra": c.get("spectra"),
+            "psms_passing_filters": psms[2], "peptide_groups_passing_filters": peptides[2],
+            "protein_groups_passing_filters": groups[1],
+            "master_proteins_high_confidence": (c.get("master_by_conf") or {}).get(HIGH)}
+
+
+def json_raw_files(rep):
+    per_file = rep.get("per_file", {})
+    out = []
+    for f in rep.get("raw_files", []):
+        s = per_file.get(f["name"].lower(), {})
+        spectra, good = s.get("spectra"), s.get("psms_filtered")
+        out.append(dict(f, msms_spectra=spectra, psms=s.get("psms"), psms_high_confidence=s.get("psms_high"),
+                        psms_passing_filters=good,
+                        id_rate_percent=round(100 * good / spectra, 2) if spectra and good is not None else None))
+    return out
+
+
+def json_channel_loading(rep):
+    sums = rep.get("channel_sums")
+    if not sums:
+        return None
+    mean = sum(sums) / len(sums)
+    samples = (rep.get("study") or {}).get("samples", [])
+    if len(samples) != len(sums):
+        samples = [{"label": f"#{i}", "name": "", "channel": ""} for i in range(1, len(sums) + 1)]
+    return [{"sample": s["label"], "name": s["name"], "channel": s["channel"], "abundance_sum": v,
+             "percent_of_mean": round(100 * v / mean, 1) if mean else None} for s, v in zip(samples, sums)]
+
+
+def json_key_settings(workflows):
+    return {section: [{"setting": label, "value": value, "node": node} for label, value, node in rows]
+            for section, rows in collect_key_settings(workflows).items()}
+
+
+def json_workflow(wf):
+    wf = dict(wf, user=show_name(wf.get("user")))
+    if "machine" in wf:
+        wf["machine"] = show_name(wf["machine"])
+    wf["nodes"] = [dict(n, params=[dict(p, value=scrub(p["value"])) for p in n["params"]])
+                   for n in wf.get("nodes", [])]
+    return wf
+
+
+def json_file(rep):
+    out = {"name": rep["name"], "path": show_path(os.path.abspath(rep["path"])), "kind": rep["kind"],
+           "size": rep["size"], "modified": rep["modified"]}
+    if rep["kind"] == "error":
+        out["error"] = rep.get("error")
+    elif rep["kind"] == "other":
+        out["version_hits"] = rep.get("hits", {})
+    elif rep["kind"] == "study":
+        out["study"] = rep["study"]
+        out["analyses"] = [dict(a, workflows=[json_workflow(w) for w in a["workflows"]],
+                                key_settings=json_key_settings(a["workflows"]))
+                           for a in rep.get("analyses", [])]
+    else:
+        workflows = rep.get("workflows", [])
+        out.update({"detailed_counts": rep.get("detailed"),
+                    "summary": json_summary(rep),
+                    "versions": rep.get("versions", {}),
+                    "study": rep.get("study"),
+                    "channel_loading": json_channel_loading(rep),
+                    "methods_summary": methods_summary(rep),
+                    "counts": json_counts(rep.get("counts", {})),
+                    "raw_files": json_raw_files(rep),
+                    "key_settings": json_key_settings(workflows),
+                    "workflows": [json_workflow(w) for w in workflows],
+                    "log": [{"node": node, "message": text} for node, text in rep.get("log", [])],
+                    "warnings": [{"node": node, "message": text} for node, text in rep.get("warnings", [])],
+                    "tables": rep.get("tables", [])})
+    return out
+
+
+def json_default(obj):
+    if isinstance(obj, bytes):
+        return f"<binary data, {len(obj)} bytes>"
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    return str(obj)
+
+
+def render_json(reports, title):
+    """All data behind the report as JSON (for scripts and for comparing runs)."""
+    data = {"generator": f"pd-study-report {__version__}",
+            "generated": datetime.now().isoformat(timespec="seconds"),
+            "title": title, "anonymized": ANONYMIZE,
+            "files": [json_file(r) for r in reports]}
+    return json.dumps(data, indent=2, ensure_ascii=False, default=json_default)
+
+
 # ======================= PDF =======================
 
 def find_browser():
@@ -1433,12 +1581,30 @@ def safe_filename(text):
     return re.sub(r"[^\w.-]+", "_", text).strip("_") or "report"
 
 
+def write_text(path, text):
+    """Write a report file; fall back to the current folder if the target is not writable."""
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+    except OSError as err:  # e.g. read-only data folder
+        fallback = os.path.join(os.getcwd(), os.path.basename(path))
+        print(f"Cannot write {path} ({err}); writing to the current folder instead.")
+        with open(fallback, "w", encoding="utf-8") as f:
+            f.write(text)
+        return fallback
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Create an HTML/PDF report from Proteome Discoverer .pdResult, .msf and .pdStudy files.")
     parser.add_argument("paths", nargs="*", default=[SCRIPT_DIR],
                         help="files or folders to read (default: the folder of this script)")
     parser.add_argument("-o", "--output", help="path of the HTML report (default: next to the input files)")
+    parser.add_argument("--out", metavar="FOLDER",
+                        help="folder for the report files (created if missing; default: next to the input files)")
+    parser.add_argument("--json", action="store_true",
+                        help="also write all report data as a .json file (e.g. to compare runs)")
     parser.add_argument("--pdf", action="store_true", help="also write a PDF (needs Edge, Chrome or Chromium)")
     parser.add_argument("--anonymize", action="store_true",
                         help="hide user names, computer names and folder paths")
@@ -1470,20 +1636,24 @@ def main():
     reports.sort(key=lambda r: {"sqlite": 0, "study": 1}.get(r["kind"], 2))  # results first
     studies = list(dict.fromkeys(s for s in ((r.get("study") or {}).get("name") for r in reports) if s))
     title = args.title or (", ".join(studies) if studies else os.path.splitext(reports[0]["name"])[0])
+    if args.out:
+        try:
+            os.makedirs(args.out, exist_ok=True)
+        except OSError as err:
+            print(f"Cannot create the output folder {args.out} ({err}).")
+            return 1
     if args.output:
         html_path = args.output if args.output.lower().endswith((".html", ".htm")) else args.output + ".html"
+        if args.out and not os.path.isabs(html_path):
+            html_path = os.path.join(args.out, html_path)
     else:
-        html_path = os.path.join(os.path.dirname(os.path.abspath(files[0])),
-                                 f"PD_report_{safe_filename(title)}.html")
+        folder = args.out or os.path.dirname(os.path.abspath(files[0]))
+        html_path = os.path.join(folder, f"PD_report_{safe_filename(title)}.html")
 
-    try:
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(render_report(reports, title))
-    except OSError as err:  # e.g. read-only data folder
-        print(f"Cannot write {html_path} ({err}); writing to the current folder instead.")
-        html_path = os.path.join(os.getcwd(), os.path.basename(html_path))
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(render_report(reports, title))
+    html_path = write_text(html_path, render_report(reports, title))
+    json_path = None
+    if args.json:
+        json_path = write_text(os.path.splitext(html_path)[0] + ".json", render_json(reports, title))
 
     print("\n" + "=" * 70)
     print("SUMMARY")
@@ -1491,6 +1661,8 @@ def main():
         version = (rep.get("versions") or {}).get("created") or {"study": "study file"}.get(rep["kind"], rep["kind"])
         print(f"  {rep['name']}: {version}")
     print(f"\nHTML report: {os.path.abspath(html_path)}")
+    if json_path:
+        print(f"JSON data:   {os.path.abspath(json_path)}")
     if args.pdf:
         pdf_path = os.path.splitext(html_path)[0] + ".pdf"
         if write_pdf(render_report(reports, title, expand=True), pdf_path):
